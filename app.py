@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 from flask import Flask, jsonify, render_template, request, send_file
 
+from liver3d.lus_export import export_lus_anatomy_rle
 from liver3d.models import (
     AVAILABLE_HF_TASKS,
     TOTALSEG_TASKS,
@@ -146,6 +147,64 @@ def serve_viewer(job_id: str):
     if not html_file.exists():
         return "Viewer not found", 404
     return send_file(html_file)
+
+
+@app.route("/api/jobs/<job_id>/export-lus", methods=["POST"])
+def api_export_lus(job_id: str):
+    payload = request.get_json(silent=True) or {}
+    reviewed = payload.get("reviewed") is True
+    if not reviewed:
+        return jsonify({"ok": False, "error": "請先勾選人工覆核確認（reviewed=True）再匯出 LUS 規劃解剖檔。"}), 400
+
+    job_dir = RUNS_DIR / job_id
+    ct_path = job_dir / "volume_deidentified.nii.gz"
+    mask_path = job_dir / "segmentation_labels.nii.gz"
+    audit_path = job_dir / "deidentification_audit.json"
+    if not ct_path.exists() or not mask_path.exists():
+        return jsonify({"ok": False, "error": "找不到重建後的 volume 或 segmentation 檔案。"}), 404
+
+    input_type = "nifti"
+    if audit_path.exists():
+        try:
+            input_type = str(json.loads(audit_path.read_text(encoding="utf-8")).get("input_type", "nifti"))
+        except Exception:
+            input_type = "nifti"
+
+    target_spacing = float(payload.get("target_spacing_mm", 2.0))
+    out_json = job_dir / "lus_patient_anatomy.lpanatomy.json"
+    try:
+        exported = export_lus_anatomy_rle(
+            ct_path,
+            mask_path,
+            out_json,
+            input_type=input_type,
+            reviewed=True,
+            target_spacing_mm=target_spacing,
+        )
+        return jsonify(
+            {
+                "ok": True,
+                "download_url": f"/runs/{job_id}/lus-anatomy.json",
+                "volume_fingerprint": exported["volume_fingerprint"],
+                "lesions": exported["lesions"],
+                "has_ribs": "ribs" in exported["structures"],
+            }
+        )
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+@app.route("/runs/<job_id>/lus-anatomy.json")
+def serve_lus_anatomy(job_id: str):
+    json_file = RUNS_DIR / job_id / "lus_patient_anatomy.lpanatomy.json"
+    if not json_file.exists():
+        return "LUS anatomy JSON not found", 404
+    return send_file(
+        json_file,
+        mimetype="application/json",
+        as_attachment=True,
+        download_name=f"lus_patient_{job_id}.lpanatomy.json",
+    )
 
 
 if __name__ == "__main__":

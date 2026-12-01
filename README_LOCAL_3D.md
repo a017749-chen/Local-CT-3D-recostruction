@@ -16,6 +16,9 @@
 3. **3D 重建與互動檢視 (`liver3d/reconstruct.py`)**
    - Z 軸各向同性升採樣 + 高斯平滑 + `Marching Cubes` 物理毫米網格萃取。
    - 輸出離線獨立互動式 3D WebGL (`3d_liver_tumor_viewer.html`)、量化摘要 (`reconstruction_summary.json`) 與標準 NIfTI 標籤檔 (`segmentation_labels.nii.gz`)。
+4. **人工覆核後匯出至 LUS-Ablation 3D 規劃器 (`liver3d/lus_export.py`)**:
+   - 完成分割並於 3D WebGL 檢視器人工確認無誤（勾選覆核確認或 CLI 傳入 `--reviewed`）後，可匯出不含 CT 像素之 `liverplan/anatomy-rle-1` (`.lpanatomy.json`) 至 `lus-ablation-planner` 進行腹腔鏡超音波模擬與進針規劃。
+   - **重要聲明**：本橋接僅傳送去識別化二值幾何遮罩，不提供影像配準或臨床安全保證，不得直接用於臨床診斷或手術導航。
 
 ---
 

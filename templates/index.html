@@ -158,12 +158,46 @@
             html += `<tr><td>${s.name}</td><td>${s.volume_ml}</td><td>${s.equivalent_sphere_diameter_mm}</td></tr>`;
           }
           html += '</table>';
+          html += `
+            <div style="margin-top:12px;padding-top:10px;border-top:1px solid #1e293b;">
+              <label style="display:flex;align-items:flex-start;gap:6px;font-size:11px;color:#cbd5e1;cursor:pointer;margin-bottom:8px;">
+                <input id="lus-review-confirm" type="checkbox" style="width:auto;margin-top:2px;" />
+                <span>我已於右側 3D 檢視器人工覆核肝臟、腫瘤與血管分割結果（僅供 LUS 幾何模擬，非臨床導航）</span>
+              </label>
+              <button class="btn-secondary" style="border-color:#0ea5e9;color:#38bdf8;" onclick="exportLusAnatomy('${jobId}')">匯出至 LUS-Ablation 規劃器 (.lpanatomy.json)</button>
+              <div id="lus-export-status" style="margin-top:6px;font-size:11px;color:#94a3b8;"></div>
+            </div>`;
           document.getElementById('summary-box').innerHTML = html;
         } else if (jr.status === 'error') {
           clearInterval(timer);
           st.textContent = '失敗：' + jr.error;
         }
       }, 1500);
+    }
+    async function exportLusAnatomy(jobId) {
+      const box = document.getElementById('lus-export-status');
+      const chk = document.getElementById('lus-review-confirm');
+      if (!chk || !chk.checked) {
+        box.style.color = '#f59e0b';
+        box.textContent = '請先勾選上方的「人工覆核分割結果」確認框。';
+        return;
+      }
+      box.style.color = '#94a3b8';
+      box.textContent = '正在編碼 RLE 解剖遮罩（不含 CT 像素）...';
+      const res = await fetch(`/api/jobs/${jobId}/export-lus`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ reviewed: true, target_spacing_mm: 2.0 })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        box.style.color = '#ef4444';
+        box.textContent = '匯出失敗：' + data.error;
+        return;
+      }
+      box.style.color = '#10b981';
+      box.textContent = `匯出完成 (${data.volume_fingerprint.slice(0, 12)})，請將下載檔載入 LUS-Ablation 規劃器右上角 Patient Anatomy 面板。`;
+      window.location.href = data.download_url;
     }
   </script>
 </body>
