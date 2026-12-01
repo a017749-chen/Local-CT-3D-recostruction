@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
+from liver3d.lus_export import export_lus_anatomy_rle
 from liver3d.models import TOTALSEG_TASKS
 from liver3d.pipeline import run_local_pipeline
 
@@ -34,6 +35,8 @@ def main() -> None:
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"], help="Inference device")
     parser.add_argument("--xy-spacing", type=float, default=0.703, help="In-plane spacing (mm) for 2D JPG/PNG stacks")
     parser.add_argument("--z-spacing", type=float, default=5.0, help="Slice thickness (mm) for 2D JPG/PNG stacks")
+    parser.add_argument("--export-lus-rle", default=None, help="Optional output path for liverplan/anatomy-rle-1 JSON")
+    parser.add_argument("--reviewed", action="store_true", help="Confirm manual review of 3D segmentation before exporting LUS RLE")
     args = parser.parse_args()
 
     res = run_local_pipeline(
@@ -46,6 +49,20 @@ def main() -> None:
         xy_spacing_mm=args.xy_spacing,
         z_spacing_mm=args.z_spacing,
     )
+    if args.export_lus_rle:
+        out_dir = Path(args.output)
+        lus_payload = export_lus_anatomy_rle(
+            res["deidentification"]["volume_path"],
+            out_dir / "segmentation_labels.nii.gz",
+            Path(args.export_lus_rle),
+            input_type=res["deidentification"]["input_type"],
+            reviewed=bool(args.reviewed),
+        )
+        res["lus_export"] = {
+            "path": str(args.export_lus_rle),
+            "volume_fingerprint": lus_payload["volume_fingerprint"],
+            "lesions": lus_payload["lesions"],
+        }
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
