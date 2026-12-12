@@ -39,7 +39,8 @@
     <aside>
       <div class="card">
         <label>本地影像路徑（DICOM 資料夾 / .nii.gz / 2D 切片資料夾）</label>
-        <input id="input-path" value="C:\Antigravity\liver-3d-nnunet\images" />
+        <select id="series" hidden aria-label="DICOM 序列"></select>
+        <input id="input-path" oninput="const sel=document.getElementById('series');sel.replaceChildren();sel.hidden=true" value="C:\Antigravity\liver-3d-nnunet\images" />
         <div class="row" style="margin-top:10px;">
           <div>
             <label>分割引擎</label>
@@ -69,8 +70,16 @@
         </div>
         <div class="row" style="margin-top:10px;">
           <div><label>2D 像素間距 XY (mm)</label><input id="xy-mm" type="number" step="0.001" value="0.703" /></div>
-          <div><label>2D 層厚 Z (mm)</label><input id="z-mm" type="number" step="0.1" value="5.0" /></div>
+          <div><label>估計層距 Z (mm)</label><input id="z-mm" type="number" step="0.1" value="5.0" /></div>
         </div>
+        <label style="margin-top:10px"><input id="smooth" type="checkbox" checked style="width:auto"> 平滑血管與肝緣（僅影響顯示）</label>
+        <details style="font-size:12px;color:#cbd5e1">
+          <summary>JPEG / PNG 方向與分割設定</summary>
+          <label>檔名按數字排序後的方向</label>
+          <select id="order"><option value="head-first">頭 → 腳</option><option value="feet-first">腳 → 頭</option></select>
+          <label>8-bit 校準模式</label>
+          <select id="profile"><option value="standard">一般</option><option value="legacy-venous">舊版固定範圍（限原案例）</option></select>
+        </details>
         <button class="btn-primary" style="margin-top:12px;" onclick="startRun()">開始本地去識別化與 3D 重建</button>
         <div id="run-status" style="margin-top:8px;font-size:12px;color:#94a3b8;">待命中（資料全程保留於本機）。</div>
       </div>
@@ -134,6 +143,10 @@
       const st = document.getElementById('run-status');
       st.textContent = '正在進行本地去識別化、分割與 3D 重建...';
       const body = {
+        smooth: document.getElementById('smooth').checked,
+        jpeg_slice_order: document.getElementById('order').value,
+        jpeg_profile: document.getElementById('profile').value,
+        dicom_series_uid: document.getElementById('series').value,
         input_path: document.getElementById('input-path').value,
         engine: document.getElementById('engine').value,
         totalseg_task: document.getElementById('totalseg-task').value,
@@ -143,27 +156,40 @@
       };
       const res = await fetch('/api/reconstruct', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
       const data = await res.json();
+      if (data.series) {
+        const sel = document.getElementById('series');
+        sel.replaceChildren(new Option('請選擇序列', ''));
+        for (const series of data.series) {
+          sel.add(new Option(series.description + ' · ' + series.slice_count + ' 張 · ' + series.uid, series.uid));
+        }
+        sel.hidden = false;
+      }
       if (!data.ok) { st.textContent = '錯誤：' + data.error; return; }
       const jobId = data.job_id;
       const timer = setInterval(async () => {
         const jr = await (await fetch('/api/jobs/' + jobId)).json();
         if (jr.status === 'done') {
           clearInterval(timer);
-          st.textContent = '重建完成（引擎：' + jr.result.engine_used + '）';
+          const rec = jr.result.reconstruction;
+          const state = {complete:'重建完成', review_required:'需要覆核', no_surface:'無可顯示表面'};
+          st.textContent = [state[rec.status], jr.result.engine_used, ...rec.warnings].join(' · ');
           document.getElementById('viewer-frame').src = jr.viewer_url;
           const structs = jr.result.reconstruction.structures;
-          let html = '<table><tr><th>結構</th><th>體積 (mL)</th><th>球徑 (mm)</th></tr>';
+          let html = `<a style="color:#38bdf8" target="_blank" rel="noopener" href="/runs/${jobId}/source-slices">查看 3D 輪廓與來源切片覆疊</a>`;
+          html += '<table><tr><th>結構</th><th>體素</th><th>體積 (mL)</th><th>球徑 (mm)</th></tr>';
           for (const k of Object.keys(structs)) {
             const s = structs[k];
-            html += `<tr><td>${s.name}</td><td>${s.volume_ml}</td><td>${s.equivalent_sphere_diameter_mm}</td></tr>`;
+            html += `<tr><td>${s.name}</td><td>${s.voxels}</td><td>${s.volume_ml ?? '—'}</td><td>${s.equivalent_sphere_diameter_mm ?? '—'}</td></tr>`;
           }
           html += '</table>';
-          html += `
+          if (jr.result.label_schema === 'liver3d-organs' && structs.label_1 &&
+              (structs.label_2 || structs.label_3) && (structs.label_5 || structs.label_6)) html += `
             <div style="margin-top:12px;padding-top:10px;border-top:1px solid #1e293b;">
               <label style="display:flex;align-items:flex-start;gap:6px;font-size:11px;color:#cbd5e1;cursor:pointer;margin-bottom:8px;">
                 <input id="lus-review-confirm" type="checkbox" style="width:auto;margin-top:2px;" />
                 <span>我已於右側 3D 檢視器人工覆核肝臟、腫瘤與血管分割結果（僅供 LUS 幾何模擬，非臨床導航）</span>
               </label>
+              <label>匯出網格間距 (mm)<input type="number" id="grid-mm" value="2" min="0.1" max="10" step="0.1"></label>
               <button class="btn-secondary" style="border-color:#0ea5e9;color:#38bdf8;" onclick="exportLusAnatomy('${jobId}')">匯出至 LUS-Ablation 規劃器 (.lpanatomy.json)</button>
               <div id="lus-export-status" style="margin-top:6px;font-size:11px;color:#94a3b8;"></div>
             </div>`;
@@ -187,7 +213,7 @@
       const res = await fetch(`/api/jobs/${jobId}/export-lus`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ reviewed: true, target_spacing_mm: 2.0 })
+        body: JSON.stringify({ reviewed: true, target_spacing_mm: Number(document.getElementById('grid-mm').value) })
       });
       const data = await res.json();
       if (!data.ok) {

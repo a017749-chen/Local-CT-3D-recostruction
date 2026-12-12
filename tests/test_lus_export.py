@@ -85,6 +85,7 @@ def test_export_ras_nifti_reorients_to_lps_and_extracts_ribs(tmp_path: Path):
         out_json,
         input_type="nifti",
         reviewed=True,
+        label_schema="liver3d-organs",
         target_spacing_mm=2.0,
     )
     assert out_json.exists()
@@ -137,14 +138,20 @@ def test_export_8bit_stack_flips_z_to_superior(tmp_path: Path):
     nib.save(nib.Nifti1Image(ct, affine), str(ct_path))
     nib.save(nib.Nifti1Image(seg, affine), str(mask_path))
 
+    with pytest.raises(ValueError, match="target_spacing_mm"):
+        export_lus_anatomy_rle(ct_path, mask_path, out_json, input_type="2d_image_stack_8bit",
+                               reviewed=True, label_schema="liver3d-organs", target_spacing_mm=2.0)
+    assert not out_json.exists()
     payload = export_lus_anatomy_rle(
         ct_path,
         mask_path,
         out_json,
         input_type="2d_image_stack_8bit",
         reviewed=True,
-        target_spacing_mm=2.0,
+        label_schema="liver3d-organs",
+        target_spacing_mm=1.0,
     )
+    assert payload["structures"]["portal_vein"]["voxels"] > 0
     # After flipping Z to +S, k=2 (superior end) becomes positive LPS.z (+S)
     assert payload["lesions"][0]["centroid_lps_mm"][2] > 0
 
@@ -165,6 +172,7 @@ def test_flask_export_lus_endpoint_gate(tmp_path: Path, monkeypatch):
     nib.save(nib.Nifti1Image(ct, affine), str(job_dir / "volume_deidentified.nii.gz"))
     nib.save(nib.Nifti1Image(seg, affine), str(job_dir / "segmentation_labels.nii.gz"))
 
+    (job_dir / "pipeline_result.json").write_text(json.dumps({"engine_used": "heuristic_8bit"}))
     client = flask_app.app.test_client()
     r_bad = client.post("/api/jobs/job123/export-lus", json={"reviewed": False})
     assert r_bad.status_code == 400

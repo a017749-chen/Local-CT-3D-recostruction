@@ -180,7 +180,7 @@ def map_totalseg_labels(
     """
     Map raw TotalSegmentator class IDs into the unified label schema:
       - liver_segments -> 1..8 Couinaud S1..S8
-      - others -> 1=Liver, 2=Tumor, 4=Gallbladder, 5=Portal/Intrahepatic Vessels, 6=IVC, 7=Aorta
+      - others -> 1=Liver, 2=Tumor, 4=Gallbladder, 5=Portal/Splenic, 6=IVC, 7=Aorta, 9=Untyped hepatic vessels
     """
     if task_preset == "liver_segments":
         if segments_arr is None:
@@ -200,9 +200,9 @@ def map_totalseg_labels(
         merged[total_arr == 4] = 4     # gallbladder
 
     if vessels_arr is not None:
-        # Preserve gallbladder/IVC/aorta while merging intrahepatic vascular branches into vessel channel 5
-        intra_v = (vessels_arr == 1) & (~np.isin(merged, (4, 6, 7)))
-        merged[intra_v] = 5
+        # Keep untyped branches separate from the portal/splenic channel.
+        intra_v = (vessels_arr == 1) & (~np.isin(merged, (4, 5, 6, 7)))
+        merged[intra_v] = 9
         # Liver tumor overwrites underlying liver parenchyma or vessel voxels
         merged[vessels_arr == 2] = 2
 
@@ -212,12 +212,22 @@ def map_totalseg_labels(
     return merged
 
 
+def _save_liver_layer(mask, affine, path):
+    """Keep the pre-merge liver for display so other labels cannot punch holes in it."""
+    image = nib.Nifti1Image(mask.astype(np.uint8), affine)
+    image.header.set_xyzt_units("mm")
+    image.header["intent_name"] = b"liver3d-shell"
+    nib.save(image, path)
+
+
 def predict_with_totalsegmentator(
     nifti_path: str | Path,
     out_mask_path: str | Path,
     task_preset: str = "liver_combo",
     device: str = "auto",
     totalseg_home: Path | None = None,
+    *,
+    liver_layer_path: Path | None = None,
 ) -> Path:
     """Run local TotalSegmentator CT inference on CUDA GPU (or CPU) with grid validation."""
     if task_preset not in TOTALSEG_TASKS:
@@ -269,6 +279,8 @@ def predict_with_totalsegmentator(
             total_arr = _run_ts(ts_api, task="total", fast=False, roi_subset=TOTALSEG_LIVER_ROIS)
             vessels_arr = _run_ts(ts_api, task="liver_vessels")
 
+    if total_arr is not None and liver_layer_path is not None:
+        _save_liver_layer(total_arr == 5, src_img.affine, liver_layer_path)
     merged = map_totalseg_labels(
         task_preset,
         total_arr=total_arr,
@@ -463,7 +475,7 @@ def _calibrate_ct_landmarks(body: np.ndarray, sm_organ: np.ndarray) -> tuple[flo
     return y_sp, x_sp, y_top, liv_med
 
 
-def _segment_venous_4805699_profile(
+def _segment_legacy_venous_profile(
     body: np.ndarray,
     sm_organ: np.ndarray,
     sm_vessel: np.ndarray,
@@ -591,6 +603,16 @@ def _segment_venous_4805699_profile(
     }
 
 
+def _restore_thin_margin(core, candidates):
+    """Recover narrow in-plane extensions removed by the 7x7 opening.
+
+    Only follow connected, already eligible pixels for at most one extra
+    kernel width. Never bridge gaps, change slices or extrapolate beyond the ROI.
+    """
+    return ndimage.binary_dilation(core, structure=np.ones((1, 3, 3)),
+                                   iterations=10, mask=candidates)
+
+
 def _segment_calibrated_ct_profile(
     body: np.ndarray,
     sm_organ: np.ndarray,
@@ -653,7 +675,7 @@ def _segment_calibrated_ct_profile(
     liver_core = _largest_cc(ndimage.binary_opening(liver_cand, structure=np.ones((1, 7, 7))))
     liver_mask = ndimage.binary_fill_holes(
         ndimage.binary_closing(
-            ndimage.binary_dilation(liver_core, structure=np.ones((1, 7, 7))) & liver_cand,
+            _restore_thin_margin(liver_core, liver_cand),
             structure=np.ones((1, 5, 5)),
         )
     )
@@ -769,11 +791,16 @@ def _segment_calibrated_ct_profile(
     }
 
 
-def segment_8bit_ct_heuristic(nifti_path: str | Path, out_mask_path: str | Path) -> Path:
+def segment_8bit_ct_heuristic(
+    nifti_path: str | Path, out_mask_path: str | Path, *, profile: str = "standard",
+    liver_layer_path: Path | None = None,
+) -> Path:
     """
     Fast local 8-bit windowed CT segmentation (Liver=1, Tumor=2, optional Lesion=3,
     Gallbladder=4, Portal Vein=5, Hepatic Veins/IVC=6, Aorta=7) via anatomical landmark calibration.
     """
+    if profile not in {"standard", "legacy-venous"}:
+        raise ValueError("未知的 8-bit 分割模式。")
     src_img = nib.load(str(nifti_path))
     vol_xyz = np.asarray(src_img.dataobj, dtype=np.float32)
     # Transpose (X, Y, Z) -> (Z, Y, X)
@@ -784,14 +811,14 @@ def segment_8bit_ct_heuristic(nifti_path: str | Path, out_mask_path: str | Path)
     sm_organ = ndimage.gaussian_filter(stack, sigma=(0.4, 1.2, 1.2))
     sm_vessel = ndimage.gaussian_filter(stack, sigma=(0.4, 1.0, 1.0))
     local_mean = ndimage.uniform_filter(sm_vessel, size=(1, 15, 15))
-    landmarks = _calibrate_ct_landmarks(body, sm_organ)
-    y_sp, _, _, liv_med = landmarks
-
-    if liv_med >= 175.0 and z_dim <= 29 and y_sp <= 355.0:
-        layer_masks = _segment_venous_4805699_profile(body, sm_organ, sm_vessel, local_mean)
+    if profile == "legacy-venous":
+        layer_masks = _segment_legacy_venous_profile(body, sm_organ, sm_vessel, local_mean)
     else:
+        landmarks = _calibrate_ct_landmarks(body, sm_organ)
         layer_masks = _segment_calibrated_ct_profile(body, sm_organ, sm_vessel, local_mean, landmarks)
 
+    if liver_layer_path is not None:
+        _save_liver_layer(layer_masks[1].transpose(2, 1, 0), src_img.affine, liver_layer_path)
     label_zyx = np.zeros_like(stack, dtype=np.uint8)
     for code, mask in layer_masks.items():
         if np.any(mask):

@@ -18,6 +18,7 @@ from liver3d.models import (
     list_local_models,
     list_totalseg_models,
 )
+from liver3d.deidentify import list_dicom_series
 from liver3d.pipeline import run_local_pipeline
 
 APP_ROOT = Path(__file__).resolve().parent
@@ -85,6 +86,7 @@ def _run_job(
     device: str,
     xy_mm: float,
     z_mm: float,
+    options: dict,
 ):
     out_dir = RUNS_DIR / job_id
     try:
@@ -97,6 +99,7 @@ def _run_job(
             device=device,
             xy_spacing_mm=xy_mm,
             z_spacing_mm=z_mm,
+            **options,
         )
         with JOBS_LOCK:
             JOBS[job_id] = {"status": "done", "result": res, "viewer_url": f"/runs/{job_id}/viewer"}
@@ -116,8 +119,24 @@ def api_reconstruct():
     tasks = tuple(payload.get("tasks", ["liver_segment", "livertumor_segment"]))
     totalseg_task = str(payload.get("totalseg_task", "liver_combo"))
     device = payload.get("device", "auto")
-    xy_mm = float(payload.get("xy_spacing_mm", 0.703))
-    z_mm = float(payload.get("z_spacing_mm", 5.0))
+    try:
+        xy_mm = float(payload.get("xy_spacing_mm", 0.703))
+        z_mm = float(payload.get("z_spacing_mm", 5.0))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="請確認像素間距及層距。"), 400
+    options = {
+        "dicom_series_uid": payload.get("dicom_series_uid") or None,
+        "jpeg_slice_order": payload.get("jpeg_slice_order", "head-first"),
+        "jpeg_profile": payload.get("jpeg_profile", "standard"),
+        "smooth": payload.get("smooth", True) is True,
+    }
+    if not options["dicom_series_uid"] and Path(input_path).is_dir():
+        try:
+            series = list_dicom_series(input_path)
+        except RuntimeError:
+            return jsonify(ok=False, error="無法讀取 DICOM 序列。"), 400
+        if len(series) > 1:
+            return jsonify(ok=False, series=series, error="請選擇 DICOM 序列後再次開始。"), 400
 
     job_id = uuid.uuid4().hex[:10]
     with JOBS_LOCK:
@@ -125,7 +144,7 @@ def api_reconstruct():
 
     t = threading.Thread(
         target=_run_job,
-        args=(job_id, input_path, engine, tasks, totalseg_task, device, xy_mm, z_mm),
+        args=(job_id, input_path, engine, tasks, totalseg_task, device, xy_mm, z_mm, options),
         daemon=True,
     )
     t.start()
@@ -139,6 +158,12 @@ def api_job_status(job_id: str):
     if not job:
         return jsonify({"status": "not_found"}), 404
     return jsonify(job)
+
+
+@app.route("/runs/<job_id>/source-slices")
+def serve_source_slices(job_id: str):
+    path = RUNS_DIR / job_id / "source_slice_review.png"
+    return send_file(path) if path.is_file() else ("No slice review", 404)
 
 
 @app.route("/runs/<job_id>/viewer")
@@ -163,22 +188,18 @@ def api_export_lus(job_id: str):
     if not ct_path.exists() or not mask_path.exists():
         return jsonify({"ok": False, "error": "找不到重建後的 volume 或 segmentation 檔案。"}), 404
 
-    input_type = "nifti"
-    if audit_path.exists():
-        try:
-            input_type = str(json.loads(audit_path.read_text(encoding="utf-8")).get("input_type", "nifti"))
-        except Exception:
-            input_type = "nifti"
-
-    target_spacing = float(payload.get("target_spacing_mm", 2.0))
     out_json = job_dir / "lus_patient_anatomy.lpanatomy.json"
     try:
+        audit = json.loads(audit_path.read_text(encoding="utf-8")) if audit_path.exists() else {}
+        input_type = audit.get("input_type", "nifti")
+        target_spacing = float(payload.get("target_spacing_mm", 2.0))
         exported = export_lus_anatomy_rle(
             ct_path,
             mask_path,
             out_json,
             input_type=input_type,
             reviewed=True,
+            geometry_source=audit.get("geometry_source"),
             target_spacing_mm=target_spacing,
         )
         return jsonify(
