@@ -1,6 +1,7 @@
 """Export reviewed 3D segmentations into the `liverplan/anatomy-rle-1` JSON contract for LUS-Ablation 3D Planner."""
 from __future__ import annotations
 
+from itertools import product
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +11,8 @@ import nibabel as nib
 import numpy as np
 from scipy import ndimage
 
+from liver3d.labels import require_anatomy_labels
+from liver3d.spatial import SLICE_STACK, source_ras_affine
 from geometry_guard import require_same_grid
 from liver3d.deidentify import _compute_body_mask_2d
 
@@ -120,46 +123,6 @@ def _extract_optional_ribs(
     return ribs if np.any(ribs) else None
 
 
-def _reorient_to_lps(
-    arr: np.ndarray,
-    affine: np.ndarray,
-    spacings_mm: tuple[float, float, float],
-    input_type: str,
-) -> tuple[np.ndarray, tuple[float, float, float]]:
-    """Reorient 3D volume axes to canonical DICOM LPS (+i=+L, +j=+P, +k=+S)."""
-    if input_type == "2d_image_stack_8bit":
-        # deidentify.py stores (col=+L, row=+P, slice_idx=Superior->Inferior=-S).
-        return np.ascontiguousarray(arr[:, :, ::-1]), spacings_mm
-
-    io_ornt = nib.orientations.io_orientation(affine)
-    lps_ornt = nib.orientations.axcodes2ornt(("L", "P", "S"))
-    xform = nib.orientations.ornt_transform(io_ornt, lps_ornt)
-    reoriented = nib.orientations.apply_orientation(arr, xform)
-    perm = xform[:, 0].astype(int)
-    new_spacings = (
-        float(spacings_mm[int(perm[0])]),
-        float(spacings_mm[int(perm[1])]),
-        float(spacings_mm[int(perm[2])]),
-    )
-    return np.ascontiguousarray(reoriented), new_spacings
-
-
-def _resample_mask_isotropic(
-    mask_bool: np.ndarray,
-    zoom_factors: tuple[float, float, float],
-    target_shape: tuple[int, int, int] | None = None,
-) -> np.ndarray:
-    zoomed = ndimage.zoom(mask_bool.astype(np.uint8), zoom_factors, order=0) > 0
-    if target_shape is not None and zoomed.shape != target_shape:
-        out = np.zeros(target_shape, dtype=bool)
-        sx = min(zoomed.shape[0], target_shape[0])
-        sy = min(zoomed.shape[1], target_shape[1])
-        sz = min(zoomed.shape[2], target_shape[2])
-        out[:sx, :sy, :sz] = zoomed[:sx, :sy, :sz]
-        return out
-    return zoomed
-
-
 def export_lus_anatomy_rle(
     ct_nifti_path: str | Path,
     mask_nifti_path: str | Path,
@@ -167,6 +130,8 @@ def export_lus_anatomy_rle(
     *,
     input_type: str = "nifti",
     reviewed: bool = False,
+    label_schema: str | None = None,
+    geometry_source: str | None = None,
     target_spacing_mm: float = 2.0,
 ) -> dict[str, Any]:
     """
@@ -182,18 +147,19 @@ def export_lus_anatomy_rle(
 
     ct_img = nib.load(str(ct_nifti_path))
     seg_img = nib.load(str(mask_nifti_path))
+    require_anatomy_labels(mask_nifti_path, seg_img.header, label_schema)
     require_same_grid(ct_img.shape, ct_img.affine, seg_img.shape, seg_img.affine)
 
     ct = np.asarray(ct_img.dataobj, dtype=np.float32)
     seg = np.asarray(seg_img.dataobj, dtype=np.int32)
-    dx, dy, dz = [float(v) for v in ct_img.header.get_zooms()[:3]]
+
 
     liver_raw = np.isin(seg, (1, 2, 3))
     tumor_raw = np.isin(seg, (2, 3))
     pv_raw = seg == 5
     hv_ivc_raw = seg == 6
 
-    if not np.any(liver_raw):
+    if not np.any(seg == 1):
         raise ValueError("分割結果缺少肝臟（label 1），無法匯出。")
     if not np.any(tumor_raw):
         raise ValueError("分割結果缺少腫瘤病灶（label 2/3），無法匯出。")
@@ -202,45 +168,47 @@ def export_lus_anatomy_rle(
 
     body_raw = _extract_body_mask(ct, seg, input_type)
 
-    # Reorient CT + masks into canonical DICOM LPS (+i=+L, +j=+P, +k=+S)
-    ct_lps, lps_spacings = _reorient_to_lps(ct, ct_img.affine, (dx, dy, dz), input_type)
-    seg_lps, _ = _reorient_to_lps(seg, ct_img.affine, (dx, dy, dz), input_type)
-    body_lps, _ = _reorient_to_lps(body_raw.astype(np.uint8), ct_img.affine, (dx, dy, dz), input_type)
-    liver_lps, _ = _reorient_to_lps(liver_raw.astype(np.uint8), ct_img.affine, (dx, dy, dz), input_type)
-    tumor_lps, _ = _reorient_to_lps(tumor_raw.astype(np.uint8), ct_img.affine, (dx, dy, dz), input_type)
-    pv_lps, _ = _reorient_to_lps(pv_raw.astype(np.uint8), ct_img.affine, (dx, dy, dz), input_type)
-    hv_ivc_lps, _ = _reorient_to_lps(hv_ivc_raw.astype(np.uint8), ct_img.affine, (dx, dy, dz), input_type)
-
-    body_lps_b = body_lps > 0
-    ribs_lps = _extract_optional_ribs(ct_lps, seg_lps, body_lps_b, lps_spacings, input_type)
-
-    # Crop to body tight bounding box (+2 voxels padding)
-    coords = np.argwhere(body_lps_b)
-    pad = 2
-    lo = np.maximum(0, coords.min(axis=0) - pad)
-    hi = np.minimum(np.array(body_lps_b.shape), coords.max(axis=0) + pad + 1)
-    slc = (slice(int(lo[0]), int(hi[0])), slice(int(lo[1]), int(hi[1])), slice(int(lo[2]), int(hi[2])))
-
-    s = float(target_spacing_mm)
-    zoom = (lps_spacings[0] / s, lps_spacings[1] / s, lps_spacings[2] / s)
-
-    body_iso = _resample_mask_isotropic(body_lps_b[slc], zoom)
-    target_shape = body_iso.shape
-    liver_iso = _resample_mask_isotropic(liver_lps[slc] > 0, zoom, target_shape)
-    tumor_iso = _resample_mask_isotropic(tumor_lps[slc] > 0, zoom, target_shape)
-    pv_iso = _resample_mask_isotropic(pv_lps[slc] > 0, zoom, target_shape)
-    hv_ivc_iso = _resample_mask_isotropic(hv_ivc_lps[slc] > 0, zoom, target_shape)
-    ribs_iso = (
-        _resample_mask_isotropic(ribs_lps[slc], zoom, target_shape) if ribs_lps is not None else None
+    ras = source_ras_affine(ct_img, input_type)
+    orientation = nib.orientations.ornt_transform(
+        nib.orientations.io_orientation(ras), nib.orientations.axcodes2ornt(("L", "P", "S"))
     )
+    lps = np.diag([-1, -1, 1, 1]) @ ras @ nib.orientations.inv_ornt_aff(orientation, ct.shape)
 
-    if not np.any(tumor_iso):
-        # Preserve sub-voxel tumor at nearest resampled centroid index
-        t_pts = np.argwhere(tumor_lps[slc] > 0).mean(axis=0)
-        ti = min(target_shape[0] - 1, max(0, int(round(t_pts[0] * zoom[0]))))
-        tj = min(target_shape[1] - 1, max(0, int(round(t_pts[1] * zoom[1]))))
-        tk = min(target_shape[2] - 1, max(0, int(round(t_pts[2] * zoom[2]))))
-        tumor_iso[ti, tj, tk] = True
+    def orient(data):
+        return nib.orientations.apply_orientation(data, orientation)
+
+    body_lps_b = orient(body_raw)
+    ribs_lps = _extract_optional_ribs(
+        orient(ct), orient(seg), body_lps_b, nib.affines.voxel_sizes(lps), input_type,
+    )
+    bounds = ndimage.find_objects(body_lps_b.view(np.uint8), max_label=1)[0]
+    lo = np.maximum(0, np.array([axis.start for axis in bounds]) - 2)
+    hi = np.minimum(body_lps_b.shape, np.array([axis.stop for axis in bounds]) + 2)
+    slc = tuple(slice(a, b) for a, b in zip(lo, hi))
+    # Bound the entire voxel box, including oblique corners, in physical LPS.
+    s = float(target_spacing_mm)
+    corners = np.array(list(product(*zip(lo - 0.5, hi - 0.5))))
+    world = nib.affines.apply_affine(lps, corners)
+    shape = np.maximum(1, np.ceil(np.round(np.ptp(world, axis=0) / s, 8)).astype(int))
+    if np.prod(shape.astype(float)) > 128_000_000:
+        raise ValueError("輸出網格過大，請增加 target_spacing_mm。")
+    target_shape = tuple(map(int, shape))
+    target = np.diag([s, s, s, 1.0])
+    target[:3, 3] = world.mean(axis=0) - (shape - 1) * s / 2
+    mapping = np.linalg.solve(lps, target)
+    mapping[:3, 3] -= lo
+
+    def sample(mask_lps):
+        return ndimage.affine_transform(mask_lps[slc], mapping, output_shape=target_shape,
+                                        order=0, mode="grid-constant")
+
+    body_iso = sample(body_lps_b)
+    liver_iso, tumor_iso, pv_iso, hv_ivc_iso = (
+        sample(orient(mask)) for mask in (liver_raw, tumor_raw, pv_raw, hv_ivc_raw)
+    )
+    ribs_iso = sample(ribs_lps) if ribs_lps is not None else None
+    if not tumor_iso.any() or not (pv_iso.any() or hv_ivc_iso.any()):
+        raise ValueError("重採樣後病灶或血管消失，請降低 target_spacing_mm 以保留細節。")
 
     # Post-zoom topological invariants
     liver_iso |= tumor_iso
@@ -325,6 +293,8 @@ def export_lus_anatomy_rle(
         "structures": structures,
         "lesions": lesions,
         "provenance": {
+            "geometry_source": "assumed" if input_type == SLICE_STACK else (geometry_source or "unknown"),
+            "planning_origin": "centered_volume",
             "provider": "liver-3d-nnunet",
             "input_type": input_type,
             "purpose": "de-identified reviewed binary segmentation bridge to LUS-Ablation planner",

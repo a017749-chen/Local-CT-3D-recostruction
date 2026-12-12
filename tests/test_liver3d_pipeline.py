@@ -81,7 +81,7 @@ def test_map_totalseg_labels_priority_and_segments():
     total[5:7, 5:7, 1:3] = 52  # aorta -> 7
     total[3:5, 3:5, 3:5] = 64  # portal_vein -> 5
     vessels[2:4, 2:4, 2:4] = 1 # intrahepatic vessels overlap gb -> must preserve gb(4)
-    vessels[4:6, 4:6, 4:6] = 1 # intrahepatic vessels inside liver -> 5
+    vessels[4:6, 4:6, 4:6] = 1 # intrahepatic vessels inside liver -> 9
     vessels[5:7, 2:4, 5:7] = 2 # liver_tumor -> highest priority 2
 
     merged = map_totalseg_labels("liver_combo", total_arr=total, vessels_arr=vessels)
@@ -90,7 +90,7 @@ def test_map_totalseg_labels_priority_and_segments():
     assert merged[1, 5, 1] == 6
     assert merged[5, 5, 1] == 7
     assert merged[3, 3, 3] == 5
-    assert merged[5, 5, 5] == 5
+    assert merged[5, 5, 5] == 9
     assert merged[5, 2, 5] == 2
 
     seg_raw = np.zeros(shape, dtype=np.int32)
@@ -121,7 +121,7 @@ def test_totalseg_env_isolation_and_pipeline_routing(tmp_path: Path, monkeypatch
     ct_path = tmp_path / "ct_input.nii.gz"
     nib.save(nib.Nifti1Image(np.zeros(shape, dtype=np.float32), affine), str(ct_path))
 
-    def _fake_ts(nifti_path, out_mask_path, task_preset="liver_combo", device="auto", totalseg_home=None):
+    def _fake_ts(nifti_path, out_mask_path, task_preset="liver_combo", device="auto", totalseg_home=None, liver_layer_path=None):
         mask = np.zeros(shape, dtype=np.uint8)
         zz, yy, xx = np.mgrid[0:24, 0:24, 0:12]
         mask[((zz - 12) ** 2 + (yy - 12) ** 2 + (xx - 6) ** 2) <= 25] = 1
