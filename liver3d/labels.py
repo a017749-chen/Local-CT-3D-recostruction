@@ -6,31 +6,32 @@ from pathlib import Path
 
 ANATOMY_LABELS = "liver3d-organs"
 COUINAUD_LABELS = "liver3d-couinaud"
+# Still recognised so that masks written by older versions are refused, not misread.
 OTHER_LABELS = "liver3d-other"
 LABEL_SCHEMAS = {ANATOMY_LABELS, COUINAUD_LABELS, OTHER_LABELS}
-NNUNET_ANATOMY_TASKS = {"liver_segment": 1, "livertumor_segment": 2}
+COUINAUD_TUMOR = 10
 
 
-def run_label_schema(engine: str, preset: str | None, tasks: tuple[str, ...] = ()) -> str | None:
+def embedded_schema(header) -> str | None:
+    marker = header["intent_name"].tobytes().rstrip(b"\0").decode("ascii", errors="replace")
+    return marker if marker in LABEL_SCHEMAS else None
+
+
+def run_label_schema(engine: str, preset: str | None) -> str | None:
     if engine == "totalsegmentator":
-        if preset == "liver_segments":
+        if preset in {"liver_segments", "liver_flr"}:
             return COUINAUD_LABELS
         if preset in {"total", "total_fast", "liver_combo", "liver_lesions", "liver_vessels"}:
             return ANATOMY_LABELS
         return None
     if engine == "heuristic_8bit":
         return ANATOMY_LABELS
-    if engine == "nnunet" and tasks:
-        if tasks == ("couinaud_segment",):
-            return COUINAUD_LABELS
-        return ANATOMY_LABELS if set(tasks) <= NNUNET_ANATOMY_TASKS.keys() else OTHER_LABELS
     return None
 
 
 def require_anatomy_labels(mask_path: str | Path, header, declared: str | None) -> None:
     # The marker travels with a new mask even if it is copied away from the job directory.
-    marker = header["intent_name"].tobytes().rstrip(b"\0").decode("ascii", errors="replace")
-    embedded = marker if marker in LABEL_SCHEMAS else None
+    embedded = embedded_schema(header)
     if embedded is not None and declared is not None and embedded != declared:
         raise ValueError("分割檔內的標籤定義與指定定義不一致。")
     schema = embedded or declared
@@ -42,7 +43,7 @@ def require_anatomy_labels(mask_path: str | Path, header, declared: str | None) 
             if not result.get("label_schema") and result.get("totalseg_task") in {"liver_combo", "liver_vessels"}:
                 raise ValueError("舊版肝內血管未區分種類，請以新版重新分割再匯出。")
             schema = result.get("label_schema") or run_label_schema(
-                result.get("engine_used"), result.get("totalseg_task"), tuple(result.get("nnunet_tasks") or ())
+                result.get("engine_used"), result.get("totalseg_task")
             )
     if schema is None:
         raise ValueError("無法確認遮罩的標籤定義。請用新版流程重建，或由呼叫端提供已核對的定義。")

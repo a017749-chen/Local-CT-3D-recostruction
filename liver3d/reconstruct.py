@@ -13,6 +13,7 @@ from scipy import ndimage, sparse
 from skimage.measure import marching_cubes
 
 from geometry_guard import require_same_grid
+from liver3d.labels import COUINAUD_TUMOR
 from liver3d.spatial import SLICE_STACK, source_ras_affine
 
 DEFAULT_LABEL_STYLES: dict[int, tuple[str, str, float, int]] = {
@@ -36,6 +37,7 @@ COUINAUD_LABEL_STYLES: dict[int, tuple[str, str, float, int]] = {
     6: ("Couinaud S6 (右後下段)", "#38bdf8", 0.65, 1),
     7: ("Couinaud S7 (右後上段)", "#818cf8", 0.65, 1),
     8: ("Couinaud S8 (右前上段)", "#e879f9", 0.65, 1),
+    COUINAUD_TUMOR: ("腫瘤 (Tumor)", "#ff2a2a", 0.95, 1),
 }
 
 
@@ -127,7 +129,7 @@ def reconstruct_3d_from_nifti(
     mask_nifti_path: str | Path,
     output_dir: str | Path,
     label_styles: dict[int, tuple[str, str, float, int]] | None = None,
-    title: str = "本機 nnU-Net v2 肝臟與腫瘤 3D 重建模型",
+    title: str = "本機肝臟與腫瘤 3D 重建模型",
     *,
     expected_labels: tuple[int, ...] = (),
     input_type: str = "nifti",

@@ -1,4 +1,6 @@
 > **本機端 CT / 肝臟腫瘤・膽囊・血管 3D 重建完整安裝與啟動說明：** 請參閱 **[`README_LOCAL_3D.md`](./README_LOCAL_3D.md)**（換電腦後執行 `Install-Local-3D.cmd` 或 `scripts/setup_local_env.ps1` 即可一鍵建立 Python 3.12 + CUDA PyTorch + TotalSegmentator + nnU-Net v2 環境，並以 `Start-Local-3D.cmd` 啟動 Web 工作站）。
+>
+> **以下為上游 HVM 專案的原始說明，保留供溯源。** 本機 3D 工作站不使用、也不會下載下方列出的 HVM 預訓練權重。
 
 ---
 

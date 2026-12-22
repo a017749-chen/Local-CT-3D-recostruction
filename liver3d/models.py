@@ -1,4 +1,4 @@
-"""Local nnU-Net v2 model management, HuggingFace weight sync, and 8-bit CT fallback segmentation."""
+"""Local TotalSegmentator model management and 8-bit CT fallback segmentation."""
 from __future__ import annotations
 
 import contextlib
@@ -14,15 +14,7 @@ from scipy import ndimage
 
 from geometry_guard import require_same_grid
 from liver3d.deidentify import _compute_body_mask_2d
-
-HF_REPO_ID = "Xunqi/nnunet_segment_model"
-AVAILABLE_HF_TASKS = {
-    "liver_segment": "肝臟實質分割 (2D nnU-Net v2)",
-    "livertumor_segment": "肝臟腫瘤分割 (3D FullRes nnU-Net v2)",
-    "couinaud_segment": "肝臟 Couinaud 八段分割 (3D FullRes nnU-Net v2)",
-    "spleen_segment": "脾臟分割 (3D FullRes nnU-Net v2)",
-    "muscle_segment": "肌肉/腰大肌分割 (3D FullRes nnU-Net v2)",
-}
+from liver3d.labels import COUINAUD_TUMOR
 
 TOTALSEG_LIVER_ROIS = [
     "liver",
@@ -57,6 +49,10 @@ TOTALSEG_TASKS: dict[str, dict[str, Any]] = {
         "description": "CT Couinaud 肝臟八段分割 S1–S8 (Task 570)",
         "task_ids": (298, 570),
     },
+    "liver_flr": {
+        "description": "CT 肝臟八段＋腫瘤，用於計算 FLR (Task 570 + 8)",
+        "task_ids": (298, 570, 8),
+    },
 }
 
 
@@ -85,14 +81,6 @@ def _sync_nnunet_path_bindings(raw: str, preprocessed: str, results: str) -> Non
             for attr, val in updates.items():
                 if hasattr(mod, attr):
                     setattr(mod, attr, val)
-
-
-def _set_nnunet_env(models_root: Path) -> None:
-    base = models_root.parent
-    (base / "nnUNet_raw").mkdir(parents=True, exist_ok=True)
-    (base / "nnUNet_preprocessed").mkdir(parents=True, exist_ok=True)
-    models_root.mkdir(parents=True, exist_ok=True)
-    _sync_nnunet_path_bindings(str(base / "nnUNet_raw"), str(base / "nnUNet_preprocessed"), str(models_root))
 
 
 @contextlib.contextmanager
@@ -180,12 +168,19 @@ def map_totalseg_labels(
     """
     Map raw TotalSegmentator class IDs into the unified label schema:
       - liver_segments -> 1..8 Couinaud S1..S8
+      - liver_flr -> 1..8 Couinaud S1..S8 without tumour voxels, 10=Tumor
       - others -> 1=Liver, 2=Tumor, 4=Gallbladder, 5=Portal/Splenic, 6=IVC, 7=Aorta, 9=Untyped hepatic vessels
     """
     if task_preset == "liver_segments":
         if segments_arr is None:
             raise ValueError("segments_arr is required for task_preset='liver_segments'")
         return np.clip(segments_arr, 0, 8).astype(np.uint8)
+    if task_preset == "liver_flr":
+        if segments_arr is None or vessels_arr is None:
+            raise ValueError("segments_arr and vessels_arr are required for task_preset='liver_flr'")
+        merged = np.clip(segments_arr, 0, 8).astype(np.uint8)
+        merged[vessels_arr == 2] = COUINAUD_TUMOR
+        return merged
 
     ref = next((a for a in (total_arr, vessels_arr, lesions_arr) if a is not None), None)
     if ref is None:
@@ -275,6 +270,9 @@ def predict_with_totalsegmentator(
             lesions_arr = _run_ts(ts_api, task="liver_lesions")
         elif task_preset == "liver_segments":
             segments_arr = _run_ts(ts_api, task="liver_segments")
+        elif task_preset == "liver_flr":
+            segments_arr = _run_ts(ts_api, task="liver_segments")
+            vessels_arr = _run_ts(ts_api, task="liver_vessels")
         elif task_preset == "liver_combo":
             total_arr = _run_ts(ts_api, task="total", fast=False, roi_subset=TOTALSEG_LIVER_ROIS)
             vessels_arr = _run_ts(ts_api, task="liver_vessels")
@@ -294,135 +292,10 @@ def predict_with_totalsegmentator(
     return out_nii
 
 
-def list_local_models(models_root: Path | None = None) -> dict[str, dict[str, Any]]:
-    root = models_root or default_models_root()
-    status: dict[str, dict[str, Any]] = {}
-    for task, desc in AVAILABLE_HF_TASKS.items():
-        task_dir = root / task
-        folds = sorted(
-            [
-                int(p.name.split("_")[1])
-                for p in task_dir.glob("fold_*")
-                if p.is_dir() and ((p / "checkpoint_best.pth").exists() or (p / "checkpoint_final.pth").exists())
-            ]
-        ) if task_dir.exists() else []
-        status[task] = {
-            "description": desc,
-            "installed": len(folds) > 0,
-            "folds": folds,
-            "path": str(task_dir),
-        }
-    return status
-
-
-def ensure_hf_model(
-    task_name: str,
-    models_root: Path | None = None,
-    folds: tuple[int, ...] = (0,),
-    checkpoint_name: str = "checkpoint_best.pth",
-) -> Path:
-    """Download checkpoint from HuggingFace if missing and ensure dataset.json + plans.json exist."""
-    if task_name not in AVAILABLE_HF_TASKS:
-        raise ValueError(f"Unknown task {task_name}. Choose from {list(AVAILABLE_HF_TASKS)}")
-    root = models_root or default_models_root()
-    _set_nnunet_env(root)
-    task_dir = root / task_name
-    task_dir.mkdir(parents=True, exist_ok=True)
-
-    from huggingface_hub import hf_hub_download
-
-    for f in folds:
-        fold_dir = task_dir / f"fold_{f}"
-        fold_dir.mkdir(parents=True, exist_ok=True)
-        ckpt_path = fold_dir / checkpoint_name
-        if not ckpt_path.exists():
-            hf_hub_download(
-                repo_id=HF_REPO_ID,
-                filename=f"{task_name}/fold_{f}/{checkpoint_name}",
-                local_dir=str(root),
-            )
-        dbg_path = fold_dir / "debug.json"
-        if not dbg_path.exists():
-            try:
-                hf_hub_download(
-                    repo_id=HF_REPO_ID,
-                    filename=f"{task_name}/fold_{f}/debug.json",
-                    local_dir=str(root),
-                )
-            except Exception:
-                pass
-
-    # Reconstruct dataset.json & plans.json from checkpoint init_args if absent
-    ds_path = task_dir / "dataset.json"
-    plans_path = task_dir / "plans.json"
-    if not ds_path.exists() or not plans_path.exists():
-        first_ckpt = task_dir / f"fold_{folds[0]}" / checkpoint_name
-        ckpt = torch.load(str(first_ckpt), map_location="cpu", weights_only=False)
-        init_args = ckpt.get("init_args", {})
-        if not ds_path.exists() and "dataset_json" in init_args:
-            ds_path.write_text(json.dumps(init_args["dataset_json"], indent=2), encoding="utf-8")
-        if not plans_path.exists() and "plans" in init_args:
-            plans_path.write_text(json.dumps(init_args["plans"], indent=2), encoding="utf-8")
-
-    if not ds_path.exists() or not plans_path.exists():
-        raise RuntimeError(f"Model {task_name} is missing dataset.json or plans.json in {task_dir}")
-    return task_dir
-
-
 def resolve_device(device: str = "auto") -> torch.device:
     if device == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(device)
-
-
-def predict_with_nnunet(
-    nifti_path: str | Path,
-    model_dir: str | Path,
-    out_mask_path: str | Path,
-    folds: tuple[int, ...] = (0,),
-    checkpoint_name: str = "checkpoint_best.pth",
-    device: str = "auto",
-) -> Path:
-    """Run local nnU-Net v2 inference and validate output mask grid against input CT."""
-    src_nii = Path(nifti_path)
-    out_nii = Path(out_mask_path)
-    out_nii.parent.mkdir(parents=True, exist_ok=True)
-    _set_nnunet_env(Path(model_dir).parent)
-
-    from nnunetv2.imageio.simpleitk_reader_writer import SimpleITKIO
-    from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
-
-    dev = resolve_device(device)
-    predictor = nnUNetPredictor(
-        tile_step_size=0.5,
-        use_gaussian=True,
-        use_mirroring=False,  # fast local inference
-        perform_everything_on_device=(dev.type == "cuda"),
-        device=dev,
-        verbose=False,
-        verbose_preprocessing=False,
-        allow_tqdm=True,
-    )
-    predictor.initialize_from_trained_model_folder(
-        str(model_dir),
-        use_folds=folds,
-        checkpoint_name=checkpoint_name,
-    )
-
-    # Single-process in-memory inference avoids Windows multiprocessing spawn errors inside Flask/CLI
-    rw = SimpleITKIO()
-    img_arr, props = rw.read_images([str(src_nii)])
-    seg_arr = predictor.predict_single_npy_array(img_arr, props, None, None, False)
-    rw.write_seg(seg_arr, str(out_nii), props)
-
-    if not out_nii.exists():
-        raise RuntimeError(f"nnUNet prediction did not produce {out_nii}")
-
-    # Enforce same-grid invariant from a017749-chen/nnunet
-    src_img = nib.load(str(src_nii))
-    pred_img = nib.load(str(out_nii))
-    require_same_grid(src_img.shape, src_img.affine, pred_img.shape, pred_img.affine)
-    return out_nii
 
 
 def _largest_cc(mask: np.ndarray) -> np.ndarray:

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>本機 nnU-Net v2 肝臟與腫瘤 3D 重建工作站</title>
+  <title>本機肝臟與腫瘤 3D 重建工作站</title>
   <style>
     :root { --bg:#0b1120; --panel:#111827; --border:#1f2937; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --green:#10b981; --red:#ef4444; }
     * { box-sizing:border-box; }
@@ -25,13 +25,18 @@
     table { width:100%; border-collapse:collapse; font-size:12px; margin-top:6px; }
     th, td { text-align:left; padding:5px 4px; border-bottom:1px solid #1e293b; }
     th { color:var(--muted); }
+    [hidden] { display:none !important; }
+    .note { margin-top:8px; font-size:12px; color:var(--muted); white-space:pre-line; }
+    .checks { display:flex; flex-wrap:wrap; gap:4px 12px; }
+    .checks label { display:flex; align-items:center; gap:4px; margin:0; color:var(--text); }
+    .checks input { width:auto; }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <strong>本機 nnU-Net v2 & TotalSegmentator 肝臟腫瘤 3D 重建工作站</strong>
-      <span style="font-size:12px;color:#94a3b8;margin-left:10px;">整合 a017749-chen/nnunet + TotalSegmentator CT + 本地去識別化 + Marching Cubes WebGL</span>
+      <strong>本機 TotalSegmentator 肝臟腫瘤 3D 重建工作站</strong>
+      <span style="font-size:12px;color:#94a3b8;margin-left:10px;">本地去識別化 · CT 分割 · 3D 檢視 · FLR · 醫師覆核</span>
     </div>
     <span class="badge">運算裝置：{{ gpu_name }}</span>
   </header>
@@ -47,7 +52,6 @@
             <select id="engine">
               <option value="auto">自動選擇 (CT→TotalSegmentator / 8-bit→校準重建)</option>
               <option value="totalsegmentator">TotalSegmentator CT (肝/腫瘤/膽/血管)</option>
-              <option value="nnunet">nnU-Net v2 (HF 預訓練權重)</option>
               <option value="heuristic_8bit">8-bit JPG/PNG CT 快速重建</option>
             </select>
           </div>
@@ -97,25 +101,46 @@
         <button class="btn-secondary" onclick="downloadTotalSeg('liver_combo')">下載全肝綜合包 (liver_combo)</button>
         <button class="btn-secondary" onclick="downloadTotalSeg('total_fast')">下載快速全腹 3mm (total_fast)</button>
         <button class="btn-secondary" onclick="downloadTotalSeg('liver_segments')">下載肝八段模型 (liver_segments)</button>
-      </div>
-
-      <div class="card">
-        <label>HuggingFace 預訓練權重 (Xunqi/nnunet_segment_model)</label>
-        <div id="model-list">
-          {% for task, info in models.items() %}
-          <div class="model-item">
-            <span>{{ task }}</span>
-            <span class="{{ 'ok' if info.installed else 'wait' }}">{{ '已就緒' if info.installed else '未下載' }}</span>
-          </div>
-          {% endfor %}
-        </div>
-        <button class="btn-secondary" onclick="downloadModel('liver_segment')">下載肝臟權重 (liver_segment)</button>
-        <button class="btn-secondary" onclick="downloadModel('livertumor_segment')">下載腫瘤權重 (livertumor_segment)</button>
+        <button class="btn-secondary" onclick="downloadTotalSeg('liver_flr')">下載 FLR 用模型：肝八段＋腫瘤 (liver_flr)</button>
       </div>
 
       <div class="card">
         <label>重建量化摘要</label>
         <div id="summary-box" style="font-size:12px;color:#94a3b8;">尚未執行重建。</div>
+      </div>
+
+      <div class="card" id="flr-card" hidden>
+        <label>殘餘肝體積比例 (FLR)：勾選要切除的肝段</label>
+        <div class="checks" id="flr-segments">
+          {% for n in range(1, 9) %}<label><input type="checkbox" value="{{ n }}"> S{{ n }}</label>{% endfor %}
+        </div>
+        <button class="btn-secondary" onclick="calcFlr()">計算 FLR</button>
+        <div id="flr-result" class="note" role="status"></div>
+      </div>
+
+      <div class="card" id="review-card" hidden>
+        <label for="rv-case">研究編號（例：HBP-001，勿用病歷號或姓名）</label>
+        <input id="rv-case" autocomplete="off" maxlength="15" />
+        <div class="row" style="margin-top:8px;">
+          <div><label for="rv-name">覆核醫師</label><input id="rv-name" maxlength="20" /></div>
+          <div><label for="rv-minutes">人工修正時間（分鐘）</label><input id="rv-minutes" type="number" min="0" max="600" step="1" /></div>
+        </div>
+        <label for="rv-outcome" style="margin-top:8px;">覆核結果</label>
+        <select id="rv-outcome">
+          <option value="">請選擇</option>
+          {% for key, text in review_outcomes.items() %}<option value="{{ key }}">{{ text }}</option>{% endfor %}
+        </select>
+        <label style="margin-top:8px;">有問題的部分</label>
+        <div class="checks" id="rv-issues">
+          {% for key, text in review_issues.items() %}<label><input type="checkbox" value="{{ key }}"> {{ text }}</label>{% endfor %}
+        </div>
+        <button class="btn-secondary" id="rv-save" onclick="saveReview()">儲存覆核紀錄</button>
+        <div id="rv-status" class="note" role="status"></div>
+      </div>
+
+      <div class="card">
+        <label>今年覆核統計</label>
+        <div id="review-summary" class="note" role="status">讀取中。</div>
       </div>
     </aside>
     <section style="position:relative;">
@@ -131,16 +156,79 @@
       st.textContent = data.ok ? `TotalSegmentator (${taskPreset}) 下載完成！` : `下載失敗：${data.error}`;
       if (data.ok) location.reload();
     }
-    async function downloadModel(task) {
-      const st = document.getElementById('run-status');
-      st.textContent = `正在下載 ${task} 權重...`;
-      const res = await fetch('/api/models/download', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({task}) });
-      const data = await res.json();
-      st.textContent = data.ok ? `${task} 下載完成！` : `下載失敗：${data.error}`;
-      if (data.ok) location.reload();
+    let currentJob = null;
+    const byId = id => document.getElementById(id);
+    const checked = id => [...document.querySelectorAll(`#${id} input:checked`)].map(box => box.value);
+    async function postJson(url, body) {
+      try {
+        const res = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+        return await res.json();
+      } catch (err) {
+        return { ok:false, error:'無法連線到本機程式。' };
+      }
     }
+    function note(id, text, ok) {
+      byId(id).textContent = text;
+      byId(id).style.color = ok ? 'var(--green)' : 'var(--red)';
+    }
+    function clearPreviousJob() {
+      // Never leave the previous case on screen while another one is running or being reviewed.
+      currentJob = null;
+      byId('viewer-frame').src = 'about:blank';
+      byId('summary-box').textContent = '尚未執行重建。';
+      byId('flr-card').hidden = byId('review-card').hidden = true;
+    }
+    function showJobCards(jobId, schema) {
+      currentJob = jobId;
+      byId('flr-card').hidden = schema !== 'liver3d-couinaud';
+      byId('review-card').hidden = false;
+      byId('rv-save').disabled = false;
+      byId('flr-result').textContent = byId('rv-status').textContent = '';
+      for (const id of ['rv-case', 'rv-minutes', 'rv-outcome']) byId(id).value = '';
+      for (const box of document.querySelectorAll('#flr-segments input, #rv-issues input')) box.checked = false;
+    }
+    async function calcFlr() {
+      const data = await postJson(`/api/jobs/${currentJob}/flr`, { resected_segments: checked('flr-segments').map(Number) });
+      if (!data.ok) { note('flr-result', data.error, false); return; }
+      const f = data.flr;
+      const ml = v => v === null ? '—' : `${v} mL`;
+      note('flr-result', [
+        `FLR ${f.flr_percent}%（保留 ${f.remaining_segments.map(n => 'S' + n).join('、')}）`,
+        `殘餘肝 ${ml(f.flr_ml)}，非腫瘤肝體積 ${ml(f.nontumor_liver_ml)}，腫瘤 ${ml(f.tumor_ml)}`,
+        '分母為影像量得的非腫瘤肝體積，不是標準化 FLR。結果為草稿，需醫師覆核。',
+        ...f.warnings,
+      ].join('\n'), true);
+      byId('flr-result').style.color = f.warnings.length ? '#f59e0b' : 'var(--text)';
+    }
+    async function saveReview() {
+      const minutes = byId('rv-minutes').value;
+      const data = await postJson(`/api/jobs/${currentJob}/review`, {
+        case_code: byId('rv-case').value,
+        reviewer: byId('rv-name').value,
+        outcome: byId('rv-outcome').value,
+        correction_minutes: minutes === '' ? null : Number(minutes),
+        issues: checked('rv-issues'),
+      });
+      if (!data.ok) { note('rv-status', data.error, false); return; }
+      byId('rv-save').disabled = true;
+      note('rv-status', `已儲存 ${data.review.case_code} 的覆核紀錄。`, true);
+      loadReviewSummary();
+    }
+    async function loadReviewSummary() {
+      let data;
+      try { data = await (await fetch('/api/reviews/summary')).json(); }
+      catch (err) { data = { ok:false, error:'無法讀取覆核統計。' }; }
+      if (!data.ok) { note('review-summary', data.error, false); return; }
+      byId('review-summary').style.color = '';
+      byId('review-summary').textContent = data.cases === 0
+        ? `${data.year} 年尚無覆核紀錄。`
+        : `${data.year} 年已覆核 ${data.cases} 例，可接受率 ${data.acceptable_percent}%\n` +
+          `可接受 ${data.outcomes.acceptable}，不可接受 ${data.outcomes.unacceptable}，重建失敗 ${data.outcomes.failed}`;
+    }
+    loadReviewSummary();
     async function startRun() {
       const st = document.getElementById('run-status');
+      clearPreviousJob();
       st.textContent = '正在進行本地去識別化、分割與 3D 重建...';
       const body = {
         smooth: document.getElementById('smooth').checked,
@@ -194,9 +282,11 @@
               <div id="lus-export-status" style="margin-top:6px;font-size:11px;color:#94a3b8;"></div>
             </div>`;
           document.getElementById('summary-box').innerHTML = html;
+          showJobCards(jobId, jr.result.label_schema);
         } else if (jr.status === 'error') {
           clearInterval(timer);
           st.textContent = '失敗：' + jr.error;
+          showJobCards(jobId, null);
         }
       }, 1500);
     }
