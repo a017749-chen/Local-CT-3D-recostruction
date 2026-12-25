@@ -1,25 +1,27 @@
-"""Local Flask Web UI for de-identification, nnU-Net v2 segmentation, and interactive 3D liver/tumor viewing."""
+"""Local Flask Web UI for de-identification, segmentation, 3D viewing, FLR, and physician review."""
 from __future__ import annotations
 
+import json
 import os
+import re
 import threading
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 import torch
 from flask import Flask, jsonify, render_template, request, send_file
 
+from liver3d.flr import write_flr_report
 from liver3d.lus_export import export_lus_anatomy_rle
 from liver3d.models import (
-    AVAILABLE_HF_TASKS,
     TOTALSEG_TASKS,
-    ensure_hf_model,
     ensure_totalseg_weights,
-    list_local_models,
     list_totalseg_models,
 )
 from liver3d.deidentify import list_dicom_series
 from liver3d.pipeline import run_local_pipeline
+from liver3d.review import ISSUES, OUTCOMES, append_review, summarize_reviews
 
 APP_ROOT = Path(__file__).resolve().parent
 RUNS_DIR = APP_ROOT / "local_runs"
@@ -37,10 +39,10 @@ def index():
         "index.html",
         gpu_name=gpu_name,
         cuda_available=torch.cuda.is_available(),
-        models=list_local_models(),
-        available_tasks=AVAILABLE_HF_TASKS,
         totalseg_models=list_totalseg_models(),
         totalseg_tasks=TOTALSEG_TASKS,
+        review_outcomes=OUTCOMES,
+        review_issues=ISSUES,
     )
 
 
@@ -48,22 +50,10 @@ def index():
 def api_models():
     return jsonify(
         {
-            "models": list_local_models(),
             "totalseg_models": list_totalseg_models(),
             "cuda_available": torch.cuda.is_available(),
         }
     )
-
-
-@app.route("/api/models/download", methods=["POST"])
-def api_download_model():
-    payload = request.get_json(silent=True) or {}
-    task = payload.get("task", "liver_segment")
-    try:
-        model_dir = ensure_hf_model(task)
-        return jsonify({"ok": True, "task": task, "path": str(model_dir), "models": list_local_models()})
-    except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 400
 
 
 @app.route("/api/totalseg/download", methods=["POST"])
@@ -81,7 +71,6 @@ def _run_job(
     job_id: str,
     input_path: str,
     engine: str,
-    tasks: tuple[str, ...],
     totalseg_task: str,
     device: str,
     xy_mm: float,
@@ -94,7 +83,6 @@ def _run_job(
             input_path=input_path,
             output_dir=out_dir,
             engine=engine,
-            nnunet_tasks=tasks,
             totalseg_task=totalseg_task,
             device=device,
             xy_spacing_mm=xy_mm,
@@ -116,7 +104,6 @@ def api_reconstruct():
         return jsonify({"ok": False, "error": f"找不到輸入路徑：{input_path}"}), 400
 
     engine = payload.get("engine", "auto")
-    tasks = tuple(payload.get("tasks", ["liver_segment", "livertumor_segment"]))
     totalseg_task = str(payload.get("totalseg_task", "liver_combo"))
     device = payload.get("device", "auto")
     try:
@@ -144,7 +131,7 @@ def api_reconstruct():
 
     t = threading.Thread(
         target=_run_job,
-        args=(job_id, input_path, engine, tasks, totalseg_task, device, xy_mm, z_mm, options),
+        args=(job_id, input_path, engine, totalseg_task, device, xy_mm, z_mm, options),
         daemon=True,
     )
     t.start()
@@ -226,6 +213,49 @@ def serve_lus_anatomy(job_id: str):
         as_attachment=True,
         download_name=f"lus_patient_{job_id}.lpanatomy.json",
     )
+
+
+def _job_dir(job_id: str) -> Path | None:
+    path = RUNS_DIR / job_id
+    return path if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id) and path.is_dir() else None
+
+
+@app.route("/api/jobs/<job_id>/flr", methods=["POST"])
+def api_flr(job_id: str):
+    job_dir = _job_dir(job_id)
+    if job_dir is None:
+        return jsonify(ok=False, error="找不到這次重建。"), 404
+    payload = request.get_json(silent=True) or {}
+    try:
+        return jsonify(ok=True, flr=write_flr_report(job_dir, payload.get("resected_segments")))
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+
+
+@app.route("/api/jobs/<job_id>/review", methods=["POST"])
+def api_review(job_id: str):
+    job_dir = _job_dir(job_id)
+    if job_dir is None:
+        return jsonify(ok=False, error="找不到這次重建。"), 404
+    with JOBS_LOCK:
+        running = JOBS.get(job_id, {}).get("status") == "running"
+    if running:
+        return jsonify(ok=False, error="重建還在執行，完成後再覆核。"), 409
+    payload = request.get_json(silent=True)
+    try:
+        record = append_review(RUNS_DIR, job_dir, payload if isinstance(payload, dict) else {})
+        return jsonify(ok=True, review=record)
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+
+
+@app.route("/api/reviews/summary", methods=["GET"])
+def api_review_summary():
+    try:
+        year = int(request.args.get("year") or datetime.now().year)
+        return jsonify(ok=True, **summarize_reviews(RUNS_DIR, year))
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
 
 
 if __name__ == "__main__":
